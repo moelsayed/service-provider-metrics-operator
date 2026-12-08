@@ -4,6 +4,7 @@ import (
 	"context"
 	"slices"
 	"testing"
+	"time"
 
 	"github.com/openmcp-project/controller-utils/pkg/clusters"
 	"github.com/openmcp-project/opencontrolplane-runtime/pkg/serviceprovider"
@@ -11,6 +12,7 @@ import (
 	libutils "github.com/openmcp-project/openmcp-operator/lib/utils"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
+	authenticationv1 "k8s.io/api/authentication/v1"
 	corev1 "k8s.io/api/core/v1"
 	apiextensionsv1 "k8s.io/apiextensions-apiserver/pkg/apis/apiextensions/v1"
 	"k8s.io/apimachinery/pkg/api/meta"
@@ -425,4 +427,47 @@ func TestManageCaConfigMap_SyncsCaConfigMapToWorkloadCluster(t *testing.T) {
 	}, targetConfigMap)
 	require.NoError(t, err)
 	assert.Equal(t, sourceConfigMap.Data, targetConfigMap.Data)
+}
+
+// tokenIssuingInterceptor answers TokenRequests for ServiceAccounts, which the fake client doesn't do on its own.
+func tokenIssuingInterceptor() interceptor.Funcs {
+	return interceptor.Funcs{
+		SubResourceCreate: func(ctx context.Context, c client.Client, subResourceName string, obj client.Object, subResource client.Object, opts ...client.SubResourceCreateOption) error {
+			tr, ok := subResource.(*authenticationv1.TokenRequest)
+			if !ok || subResourceName != "token" {
+				return c.SubResource(subResourceName).Create(ctx, obj, subResource, opts...)
+			}
+			tr.Status.Token = "token"
+			tr.Status.ExpirationTimestamp = metav1.NewTime(time.Now().Add(time.Hour))
+			return nil
+		},
+	}
+}
+
+func TestCreateOrUpdate_RequeuesWhileProgressing(t *testing.T) {
+	restConfig := &rest.Config{Host: "https://cluster.example.com", TLSClientConfig: rest.TLSClientConfig{CAData: []byte("ca")}}
+	platform := testutils.CreateTestClusterWithClient(t, "platform").WithRESTConfig(restConfig)
+	workload := testutils.CreateTestClusterWithClient(t, "workload").WithRESTConfig(restConfig)
+	// The ServiceAccount exists already: on the first reconcile the token Secret on the workload cluster is
+	// reconciled before the ServiceAccount on the ControlPlane.
+	cpClient := fake.NewClientBuilder().
+		WithObjects(&corev1.ServiceAccount{ObjectMeta: metav1.ObjectMeta{Name: CPServiceAccount(flux.DefaultNamespace).Name, Namespace: flux.DefaultNamespace}}).
+		WithInterceptorFuncs(tokenIssuingInterceptor()).
+		Build()
+	cp := clusters.NewTestClusterFromClient("cp", cpClient).WithRESTConfig(restConfig)
+
+	r := &MetricsOperatorReconciler{OnboardingCluster: onboardingClient(), PlatformCluster: platform, PodNamespace: openmcpNS}
+	obj := moWithInstanceID()
+	obj.Spec.Version = version1
+	pc := &apiv1alpha1.ProviderConfig{
+		Spec: apiv1alpha1.ProviderConfigSpec{
+			Versions: []apiv1alpha1.MetricsOperatorVersion{{Version: version1, ChartVersion: version1, ChartURL: new("oci://example.com/chart")}},
+		},
+	}
+
+	// Flux hasn't reconciled the new HelmReleases yet, so the managed resources are not ready.
+	res, err := r.CreateOrUpdate(context.Background(), obj, pc, clusteraccess.ClusterContext{MCPCluster: cp, WorkloadCluster: workload})
+	require.NoError(t, err)
+	assert.Equal(t, progressCheckInterval, res.RequeueAfter)
+	assert.Equal(t, serviceprovider.StatusPhaseProgressing, obj.Status.Phase)
 }
