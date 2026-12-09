@@ -142,7 +142,10 @@ func ManageFluxResources(p ManageFluxResourcesParams) {
 
 }
 
-// FluxStatus indicates whether the given object is in phase terminating, pending or ready.
+// FluxStatus indicates whether the given object is in phase terminating, pending, failed or ready.
+// Flux stamps the generation it reconciled on each condition. Until the Ready condition carries the
+// current generation, it belongs to an older spec, so the object is pending. An object that Flux has
+// stopped retrying (Stalled=True) is failed.
 func FluxStatus(o client.Object, rl apiv1alpha1.ResourceLocation) resources.Status {
 	fluxObject := o.(conditions.Getter)
 	if !o.GetDeletionTimestamp().IsZero() {
@@ -152,10 +155,24 @@ func FluxStatus(o client.Object, rl apiv1alpha1.ResourceLocation) resources.Stat
 			Location: rl,
 		}
 	}
+	if ready := conditions.Get(fluxObject, meta.ReadyCondition); ready != nil && ready.ObservedGeneration != o.GetGeneration() {
+		return resources.Status{
+			Phase:    apiv1alpha1.Pending,
+			Message:  "Waiting for Flux to reconcile the latest changes",
+			Location: rl,
+		}
+	}
 	if conditions.IsTrue(fluxObject, meta.ReadyCondition) {
 		return resources.Status{
 			Phase:    apiv1alpha1.Ready,
 			Message:  "Resource is ready",
+			Location: rl,
+		}
+	}
+	if conditions.IsTrue(fluxObject, meta.StalledCondition) {
+		return resources.Status{
+			Phase:    apiv1alpha1.Failed,
+			Message:  conditions.GetMessage(fluxObject, meta.StalledCondition),
 			Location: rl,
 		}
 	}

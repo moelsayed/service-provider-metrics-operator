@@ -471,3 +471,41 @@ func TestCreateOrUpdate_RequeuesWhileProgressing(t *testing.T) {
 	assert.Equal(t, progressCheckInterval, res.RequeueAfter)
 	assert.Equal(t, serviceprovider.StatusPhaseProgressing, obj.Status.Phase)
 }
+
+func TestReadinessResult(t *testing.T) {
+	tests := []struct {
+		name             string
+		resources        []apiv1alpha1.ManagedResource
+		wantRequeueAfter time.Duration
+		wantReason       string
+	}{
+		{
+			name:      "all ready",
+			resources: []apiv1alpha1.ManagedResource{{Phase: apiv1alpha1.Ready}, {Phase: apiv1alpha1.Ready}},
+		},
+		{
+			name:             "one pending",
+			resources:        []apiv1alpha1.ManagedResource{{Phase: apiv1alpha1.Ready}, {Phase: apiv1alpha1.Pending}},
+			wantRequeueAfter: progressCheckInterval,
+			wantReason:       "Reconciling",
+		},
+		{
+			name:       "one stalled",
+			resources:  []apiv1alpha1.ManagedResource{{Phase: apiv1alpha1.Pending}, {Phase: apiv1alpha1.Failed}},
+			wantReason: "Stalled",
+		},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			obj := &apiv1alpha1.MetricsOperator{}
+			serviceprovider.StatusProgressing(obj, "Reconciling", "Reconcile in progress")
+			res := readinessResult(obj, tt.resources)
+			assert.Equal(t, tt.wantRequeueAfter, res.RequeueAfter)
+			if tt.wantReason != "" {
+				cond := meta.FindStatusCondition(obj.Status.Conditions, serviceprovider.ServiceProviderConditionReady)
+				require.NotNil(t, cond)
+				assert.Equal(t, tt.wantReason, cond.Reason)
+			}
+		})
+	}
+}

@@ -55,7 +55,8 @@ const (
 	conditionReasonError = "ReconcileError"
 
 	// progressCheckInterval is how long to wait before checking the managed resources again while they are not ready.
-	// Status changes of the managed resources don't trigger a reconcile, and the runtime only requeues every ~30m on its own.
+	// Status changes of the managed resources don't trigger a reconcile. The runtime's own requeue is
+	// ProviderConfig.PollInterval() today and becomes ~30m with openmcp-project/opencontrolplane-runtime#90.
 	progressCheckInterval = 10 * time.Second
 )
 
@@ -89,10 +90,23 @@ func (r *MetricsOperatorReconciler) CreateOrUpdate(ctx context.Context, obj *api
 	if resultContainsErrors || err != nil {
 		return ctrl.Result{}, updateStatusError(obj, resultContainsErrors, err)
 	}
-	if !allResourcesReady(managedResources) {
-		return ctrl.Result{RequeueAfter: progressCheckInterval}, nil
+	return readinessResult(obj, managedResources), nil
+}
+
+// readinessResult returns when to check the managed resources again. It marks the MetricsOperator as
+// stalled if Flux has stopped retrying one of them.
+func readinessResult(obj *apiv1alpha1.MetricsOperator, resources []apiv1alpha1.ManagedResource) ctrl.Result {
+	switch {
+	case allResourcesReady(resources):
+		return ctrl.Result{}
+	case anyResourceFailed(resources):
+		// Flux has stopped retrying, so polling won't change anything. A spec change of the MetricsOperator
+		// triggers a reconcile; otherwise the runtime's default requeue checks again.
+		serviceprovider.StatusProgressing(obj, "Stalled", "Managed resources are stalled and need a change to recover")
+		return ctrl.Result{}
+	default:
+		return ctrl.Result{RequeueAfter: progressCheckInterval}
 	}
-	return ctrl.Result{}, nil
 }
 
 // Delete is called on every delete event
@@ -381,6 +395,15 @@ func allResourcesReady(resources []apiv1alpha1.ManagedResource) bool {
 		}
 	}
 	return true
+}
+
+func anyResourceFailed(resources []apiv1alpha1.ManagedResource) bool {
+	for _, res := range resources {
+		if res.Phase == apiv1alpha1.Failed {
+			return true
+		}
+	}
+	return false
 }
 
 func (r *MetricsOperatorReconciler) ensureInstanceID(ctx context.Context, obj *apiv1alpha1.MetricsOperator) error {
