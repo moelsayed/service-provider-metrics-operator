@@ -94,18 +94,26 @@ func (r *MetricsOperatorReconciler) CreateOrUpdate(ctx context.Context, obj *api
 }
 
 // readinessResult returns when to check the managed resources again. It marks the MetricsOperator as
-// stalled if Flux has stopped retrying one of them.
+// stalled if Flux has stopped retrying one of them and no other resource can still change that.
 func readinessResult(obj *apiv1alpha1.MetricsOperator, resources []apiv1alpha1.ManagedResource) ctrl.Result {
 	switch {
 	case allResourcesReady(resources):
 		return ctrl.Result{}
-	case anyResourceFailed(resources):
+	case ociRepositoryFailed(resources):
+		// The HelmRelease installs from the OCIRepository, so the dependency runs source -> release.
+		// A stalled source can't be cleared from downstream: a HelmRelease that is still pending is only
+		// waiting on a dead source. Report the stall instead of polling it forever.
+		serviceprovider.StatusProgressing(obj, "Stalled", "Managed resources are stalled and need a change to recover")
+		return ctrl.Result{}
+	case anyResourceWaiting(resources):
+		// A resource that is still pending can clear another one's failure, e.g. a new chart version
+		// from the OCIRepository makes helm-controller retry a stalled HelmRelease.
+		return ctrl.Result{RequeueAfter: progressCheckInterval}
+	default:
 		// Flux has stopped retrying, so polling won't change anything. A spec change of the MetricsOperator
 		// triggers a reconcile; otherwise the runtime's default requeue checks again.
 		serviceprovider.StatusProgressing(obj, "Stalled", "Managed resources are stalled and need a change to recover")
 		return ctrl.Result{}
-	default:
-		return ctrl.Result{RequeueAfter: progressCheckInterval}
 	}
 }
 
@@ -397,9 +405,18 @@ func allResourcesReady(resources []apiv1alpha1.ManagedResource) bool {
 	return true
 }
 
-func anyResourceFailed(resources []apiv1alpha1.ManagedResource) bool {
+func ociRepositoryFailed(resources []apiv1alpha1.ManagedResource) bool {
 	for _, res := range resources {
-		if res.Phase == apiv1alpha1.Failed {
+		if res.Kind == "OCIRepository" && res.Phase == apiv1alpha1.Failed {
+			return true
+		}
+	}
+	return false
+}
+
+func anyResourceWaiting(resources []apiv1alpha1.ManagedResource) bool {
+	for _, res := range resources {
+		if res.Phase != apiv1alpha1.Ready && res.Phase != apiv1alpha1.Failed {
 			return true
 		}
 	}

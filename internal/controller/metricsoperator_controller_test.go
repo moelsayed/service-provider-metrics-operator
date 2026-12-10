@@ -472,6 +472,16 @@ func TestCreateOrUpdate_RequeuesWhileProgressing(t *testing.T) {
 	assert.Equal(t, serviceprovider.StatusPhaseProgressing, obj.Status.Phase)
 }
 
+// ociRepository returns the managed OCIRepository in the given phase.
+func ociRepository(phase apiv1alpha1.InstancePhase) apiv1alpha1.ManagedResource {
+	return apiv1alpha1.ManagedResource{TypedObjectReference: corev1.TypedObjectReference{Kind: "OCIRepository"}, Phase: phase}
+}
+
+// helmRelease returns the managed HelmRelease in the given phase.
+func helmRelease(phase apiv1alpha1.InstancePhase) apiv1alpha1.ManagedResource {
+	return apiv1alpha1.ManagedResource{TypedObjectReference: corev1.TypedObjectReference{Kind: "HelmRelease"}, Phase: phase}
+}
+
 func TestReadinessResult(t *testing.T) {
 	tests := []struct {
 		name             string
@@ -490,8 +500,19 @@ func TestReadinessResult(t *testing.T) {
 			wantReason:       "Reconciling",
 		},
 		{
-			name:       "one stalled",
-			resources:  []apiv1alpha1.ManagedResource{{Phase: apiv1alpha1.Pending}, {Phase: apiv1alpha1.Failed}},
+			name:       "stalled HelmRelease",
+			resources:  []apiv1alpha1.ManagedResource{ociRepository(apiv1alpha1.Ready), helmRelease(apiv1alpha1.Failed)},
+			wantReason: "Stalled",
+		},
+		{
+			name:             "stalled HelmRelease while the OCIRepository is pending",
+			resources:        []apiv1alpha1.ManagedResource{ociRepository(apiv1alpha1.Pending), helmRelease(apiv1alpha1.Failed)},
+			wantRequeueAfter: progressCheckInterval,
+			wantReason:       "Reconciling",
+		},
+		{
+			name:       "stalled OCIRepository while the HelmRelease is pending",
+			resources:  []apiv1alpha1.ManagedResource{ociRepository(apiv1alpha1.Failed), helmRelease(apiv1alpha1.Pending)},
 			wantReason: "Stalled",
 		},
 	}
