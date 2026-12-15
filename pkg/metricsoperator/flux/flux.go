@@ -198,11 +198,7 @@ func HelmReleaseStatus(ociRepo resources.ManagedObject) resources.StatusFunc {
 		}
 		hr, ok := o.(*helmv2.HelmRelease)
 		repo, repoOK := ociRepo.GetObject().(*sourcev1.OCIRepository)
-		// An empty digest with Stalled=True is a stall before any attempt (e.g. an invalid CEL expression), which belongs to the current spec.
-		if ok && hr.Status.LastAttemptedRevisionDigest == "" && conditions.IsStalled(hr) {
-			return status
-		}
-		if !ok || !repoOK || repo.Status.Artifact == nil || attemptedArtifact(hr.Status.LastAttemptedRevisionDigest, repo.Status.Artifact.Revision) {
+		if !ok || !repoOK || appliedCurrentChart(hr, repo) {
 			return status
 		}
 		message := "Waiting for Flux to apply the current chart"
@@ -215,6 +211,15 @@ func HelmReleaseStatus(ociRepo resources.ManagedObject) resources.StatusFunc {
 			Location: rl,
 		}
 	}
+}
+
+// appliedCurrentChart reports whether the HelmRelease's conditions belong to the OCIRepository's current artifact.
+func appliedCurrentChart(hr *helmv2.HelmRelease, repo *sourcev1.OCIRepository) bool {
+	// An empty digest with Stalled=True is a stall before any attempt (e.g. an invalid CEL expression), which belongs to the current spec.
+	if hr.Status.LastAttemptedRevisionDigest == "" && conditions.IsStalled(hr) {
+		return true
+	}
+	return repo.Status.Artifact == nil || attemptedArtifact(hr.Status.LastAttemptedRevisionDigest, repo.Status.Artifact.Revision)
 }
 
 // attemptedArtifact reports whether a HelmRelease's lastAttemptedRevisionDigest refers to the OCIRepository
