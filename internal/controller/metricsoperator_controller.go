@@ -84,9 +84,6 @@ func (r *MetricsOperatorReconciler) CreateOrUpdate(ctx context.Context, obj *api
 	results, err := mgr.Apply(ctx)
 	managedResources, resultContainsErrors := resultsToResources(ctx, results)
 	obj.Status.Resources = managedResources
-	if allResourcesReady(managedResources) {
-		serviceprovider.StatusReady(obj)
-	}
 	if resultContainsErrors || err != nil {
 		return ctrl.Result{}, updateStatusError(obj, resultContainsErrors, err)
 	}
@@ -94,10 +91,12 @@ func (r *MetricsOperatorReconciler) CreateOrUpdate(ctx context.Context, obj *api
 }
 
 // readinessResult returns when to check the managed resources again. It marks the MetricsOperator as
-// stalled if Flux has stopped retrying one of them and no other resource can still change that.
+// ready once all of them are ready, and as stalled if Flux has stopped retrying one of them and no other
+// resource can still change that.
 func readinessResult(obj *apiv1alpha1.MetricsOperator, resources []apiv1alpha1.ManagedResource) ctrl.Result {
 	switch {
 	case allResourcesReady(resources):
+		serviceprovider.StatusReady(obj)
 		return ctrl.Result{}
 	case ociRepositoryFailed(resources):
 		// The HelmRelease installs from the OCIRepository, so the dependency runs source -> release.

@@ -490,8 +490,9 @@ func TestReadinessResult(t *testing.T) {
 		wantReason       string
 	}{
 		{
-			name:      "all ready",
-			resources: []apiv1alpha1.ManagedResource{{Phase: apiv1alpha1.Ready}, {Phase: apiv1alpha1.Ready}},
+			name:       "all ready",
+			resources:  []apiv1alpha1.ManagedResource{{Phase: apiv1alpha1.Ready}, {Phase: apiv1alpha1.Ready}},
+			wantReason: "ReconcileSuccess",
 		},
 		{
 			name:             "one pending",
