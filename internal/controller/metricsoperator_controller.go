@@ -54,10 +54,16 @@ import (
 const (
 	conditionReasonError = "ReconcileError"
 
-	// progressCheckInterval is how long to wait before checking the managed resources again while they are not ready.
-	// Status changes of the managed resources don't trigger a reconcile. The runtime's own requeue is
-	// ProviderConfig.PollInterval() today and becomes ~30m with openmcp-project/opencontrolplane-runtime#90.
+	// progressCheckInterval is how long to wait before checking the managed resources again while Flux is
+	// still working on them. Status changes of the managed resources don't trigger a reconcile. The runtime's
+	// own requeue is ProviderConfig.PollInterval() today and becomes ~30m with openmcp-project/opencontrolplane-runtime#90.
 	progressCheckInterval = 10 * time.Second
+
+	// failedCheckInterval replaces progressCheckInterval once every not-ready managed resource has failed on its
+	// current generation without stalling (Ready=False), e.g. a missing chart tag or a pull-secret error. Flux
+	// keeps retrying those with backoff but can't fix them by itself, so polling every 10s only adds load.
+	// 30s mirrors helm-controller's --requeue-dependency.
+	failedCheckInterval = 30 * time.Second
 )
 
 // ErrManagedResources is an end-user facing error if errors are present in Status.Resources.
@@ -82,18 +88,19 @@ func (r *MetricsOperatorReconciler) CreateOrUpdate(ctx context.Context, obj *api
 		return ctrl.Result{}, ctrlerrors.IgnoreInvalidUserInput(err)
 	}
 	results, err := mgr.Apply(ctx)
-	managedResources, resultContainsErrors := resultsToResources(ctx, results)
+	managedResources, working, resultContainsErrors := resultsToResources(ctx, results)
 	obj.Status.Resources = managedResources
 	if resultContainsErrors || err != nil {
 		return ctrl.Result{}, updateStatusError(obj, resultContainsErrors, err)
 	}
-	return readinessResult(obj, managedResources), nil
+	return readinessResult(obj, managedResources, working), nil
 }
 
 // readinessResult returns when to check the managed resources again. It marks the MetricsOperator as
 // ready once all of them are ready, and as stalled if Flux has stopped retrying one of them and no other
-// resource can still change that.
-func readinessResult(obj *apiv1alpha1.MetricsOperator, resources []apiv1alpha1.ManagedResource) ctrl.Result {
+// resource can still change that. working reports whether Flux is still busy with any not-ready resource,
+// as opposed to all of them having failed on their current generation.
+func readinessResult(obj *apiv1alpha1.MetricsOperator, resources []apiv1alpha1.ManagedResource, working bool) ctrl.Result {
 	switch {
 	case allResourcesReady(resources):
 		serviceprovider.StatusReady(obj)
@@ -106,8 +113,13 @@ func readinessResult(obj *apiv1alpha1.MetricsOperator, resources []apiv1alpha1.M
 		return ctrl.Result{}
 	case anyResourceWaiting(resources):
 		// A resource that is still pending can clear another one's failure, e.g. a new chart version
-		// from the OCIRepository makes helm-controller retry a stalled HelmRelease.
-		return ctrl.Result{RequeueAfter: progressCheckInterval}
+		// from the OCIRepository makes helm-controller retry a stalled HelmRelease. Poll quickly only while
+		// Flux is busy with the current generation. A resource that failed without stalling waits for a fix
+		// or for Flux's next retry, so back off.
+		if working {
+			return ctrl.Result{RequeueAfter: progressCheckInterval}
+		}
+		return ctrl.Result{RequeueAfter: failedCheckInterval}
 	default:
 		// Flux has stopped retrying, so polling won't change anything. A spec change of the MetricsOperator
 		// triggers a reconcile; otherwise the runtime's default requeue checks again.
@@ -136,7 +148,7 @@ func (r *MetricsOperatorReconciler) Delete(ctx context.Context, obj *apiv1alpha1
 		return ctrl.Result{}, ctrlerrors.IgnoreInvalidUserInput(err)
 	}
 	results, err := mgr.Delete(ctx)
-	managedResources, resultContainsErrors := resultsToResources(ctx, results)
+	managedResources, _, resultContainsErrors := resultsToResources(ctx, results)
 	obj.Status.Resources = managedResources
 	if resources.AllDeleted(results) {
 		return ctrl.Result{}, nil
@@ -363,9 +375,11 @@ func selectMetricsOperatorVersion(requestedVersion string, pc *apiv1alpha1.Provi
 	return apiv1alpha1.MetricsOperatorVersion{}, fmt.Errorf("%w: requested version (%s) is not available", ctrlerrors.ErrInvalidUserInput, requestedVersion)
 }
 
-func resultsToResources(ctx context.Context, results []resources.Result) ([]apiv1alpha1.ManagedResource, bool) {
+// resultsToResources converts reconcile results into managed-resource statuses. It also reports whether Flux
+// is still busy with any resource (as opposed to having failed on its current generation), which the
+// readiness decision uses to choose its requeue interval, and whether any resource reconcile errored.
+func resultsToResources(ctx context.Context, results []resources.Result) (managed []apiv1alpha1.ManagedResource, working, containsError bool) {
 	l := log.FromContext(ctx)
-	containsError := false
 	resources := make([]apiv1alpha1.ManagedResource, 0, len(results))
 	for _, res := range results {
 		obj := res.Object.GetObject()
@@ -380,12 +394,15 @@ func resultsToResources(ctx context.Context, results []resources.Result) ([]apiv
 			Message:  status.Message,
 			Location: status.Location,
 		})
+		if status.Working {
+			working = true
+		}
 		if res.Error != nil {
 			containsError = true
 			l.Error(res.Error, "resource reconcile failed", "object", objectutils.ObjectID(obj))
 		}
 	}
-	return resources, containsError
+	return resources, working, containsError
 }
 
 func nilIfEmptyString(str string) *string {
